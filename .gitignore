@@ -26,3 +26,5 @@ jobscripts
 # personal notes, not code
 DECK_SCRIPT.md
 GLOSSARY.md
+# scratch tests, kept locally
+test/xtest*.py
