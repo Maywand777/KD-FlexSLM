@@ -1,0 +1,15 @@
+matplotlib==3.10.3
+numpy==2.1.3
+pandas==2.2.3
+scikit-learn==1.6.1
+torch==2.7.0
+torchvision==0.22.0
+tqdm==4.67.1
+wandb>=0.31.0   # older versions reject the new, longer W&B API keys (0.19.11 did)
+# Missing from the original list but imported by the code:
+pytorch-lightning>=2.5,<2.6   # training/training.py
+transformers>=4.56            # teachers + warm-start; the code passes dtype= to from_pretrained (4.56+)
+datasets==3.6.0               # version lm_eval needs (README: pipelines verified against it)
+huggingface_hub
+timm>=1.0                     # SoftTargetCrossEntropy in training.py, mixup in utils.py
+lm_eval>=0.4.8                # eval/eval_lm_harness.py
