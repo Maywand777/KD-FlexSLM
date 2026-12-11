@@ -477,6 +477,13 @@ class _MemmapWindowDataset(torch.utils.data.Dataset):
         return torch.from_numpy(window)
 
 
+def _collate_same_ids(batch):
+    """Stack windows into [B, S]; inputs and labels are the same tensor (the loss shifts).
+    Module-level (not a closure) so 'forkserver'/'spawn' DataLoader workers can pickle it."""
+    ids = torch.stack(batch)
+    return ids, ids
+
+
 def load_fineweb_edu_memmap(
     max_seq_length: int = 1024,
     batch_size: int = 8,
@@ -516,17 +523,26 @@ def load_fineweb_edu_memmap(
     with open(meta_path) as f:
         meta = json.load(f)
 
-    def collate(batch):
-        ids = torch.stack(batch)
-        return ids, ids
-
     def make_loader(split: str, num_windows: int, shuffle: bool, split_seed: int):
         ds = _MemmapWindowDataset(
             os.path.join(data_dir, f'{split}.bin'), meta['dtype'],
             max_seq_length, num_windows, seed=split_seed)
+        # [Thesis, changed 2026-12-11] Workers are started with 'forkserver' instead of the default
+        # 'fork', and kept alive between epochs/validations. Several 4-GPU runs hung right after
+        # the sanity check: one rank never got its first training batch and the others waited for
+        # it until the 30 min NCCL timeout. fork() copies a process that already runs CUDA/NCCL/
+        # W&B threads, so a worker can inherit a lock that is never released and block forever;
+        # forkserver workers start from a clean process instead. The dataset opens its memmap
+        # lazily, so it pickles cheaply; collate is module-level so it can be pickled too.
+        import multiprocessing as _mp
+        extra = {}
+        if num_workers > 0:
+            extra['persistent_workers'] = True
+            if 'forkserver' in _mp.get_all_start_methods():   # Linux/Snellius; not on Windows
+                extra['multiprocessing_context'] = 'forkserver'
         return DataLoader(ds, batch_size=batch_size, shuffle=shuffle,
-                          num_workers=num_workers, collate_fn=collate,
-                          pin_memory=True, drop_last=True)
+                          num_workers=num_workers, collate_fn=_collate_same_ids,
+                          pin_memory=True, drop_last=True, **extra)
 
     # One "epoch" of training = each token seen about once on average.
     train_windows = max(1, meta['train_tokens'] // max_seq_length)

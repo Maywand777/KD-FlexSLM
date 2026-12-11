@@ -13,7 +13,13 @@ What is reordered (best recipe in the paper, "mag-cett-cett"):
     q/k/v/gate/up input columns, o/down output rows, final norm, (untied) lm_head columns.
   * attention heads, per layer, scored by CETT (normalised):
     s_h = mean over tokens of ||W_O,h u_h|| / ||y_attn||   (u_h = head output before o_proj).
-    Applied to: q/k/v rows of that head and o_proj columns (needs MHA: kv heads == heads).
+    Applied to: q/k/v rows of that head and o_proj columns.
+    GQA (kv heads < heads, e.g. Llama-3.2-1B: 32 query heads, 8 kv heads)  [added 2026-12-10]:
+    a kv head and the g = heads/kv query heads that read it form a GROUP. Groups are ranked by
+    the summed score of their query heads and moved as a whole (q rows, k/v rows, o_proj
+    columns); inside a group the query heads are ranked by their own score. Prefix slicing
+    with whole groups (q heads = multiple of g, see configs._gqa_dims) then keeps every query
+    head with the kv head it was trained with. With MHA (g = 1) this is the same as before.
   * MLP neurons, per layer, scored by CETT (normalised):
     s_j = mean over tokens of |h_j| * ||W_down[:, j]|| / ||y_ffn||.
     Applied to: gate/up rows and down columns.
@@ -21,7 +27,7 @@ What is reordered (best recipe in the paper, "mag-cett-cett"):
 Usage (see hydrallm/reorder.sh):
   python -m hydrallm.reorder --model JackFram/llama-160m --calib-bin <val.bin> --out <folder>
 The output folder is a normal Hugging Face checkpoint: point pretrained_hf_model at it.
-Not implemented: the paper's other scorings (VxC), GQA models (kv heads < heads).
+Not implemented: the paper's other scorings (VxC).
 """
 import argparse
 import json
@@ -98,12 +104,31 @@ def collect_importance(model, batches, device='cpu', embed_norms='both') -> dict
     return {'embedding': emb, 'heads': heads / seen[0], 'ffn': ffn / seen[0]}
 
 
-def compute_permutations(imp: dict) -> dict:
-    """Most important first. Stable sort, so ties keep their original order."""
+def compute_permutations(imp: dict, kv_heads: int = None) -> dict:
+    """Most important first. Stable sort, so ties keep their original order.
+
+    kv_heads (GQA): the head order is built per group: groups of g = H / kv_heads consecutive
+    query heads (they share kv head h // g) are ranked by their summed score, and the query heads
+    inside each group by their own score. 'kv' then holds the matching kv-head order.
+    kv_heads = None or H: plain per-head order (MHA), 'kv' = the same order."""
     def order(scores):
         return torch.argsort(scores, descending=True, stable=True)
+
+    def head_perm(scores):
+        H = scores.shape[0]
+        kv = H if kv_heads is None else int(kv_heads)
+        if H % kv:
+            raise ValueError(f"{H} heads cannot be split into {kv} kv groups")
+        g = H // kv
+        grouped = scores.reshape(kv, g)
+        group_order = order(grouped.sum(dim=1))                     # [kv]
+        q = torch.cat([grp * g + order(grouped[grp]) for grp in group_order.tolist()])
+        return q, group_order
+
+    hp = [head_perm(r) for r in imp['heads']]
     return {'embedding': order(imp['embedding']),
-            'heads': [order(r) for r in imp['heads']],
+            'heads': [q for q, _ in hp],
+            'kv': [k for _, k in hp],
             'ffn': [order(r) for r in imp['ffn']]}
 
 
@@ -114,10 +139,20 @@ def apply_permutations(model, perms: dict) -> None:
     """Permute the weights of an HF Llama model in place according to `perms`."""
     cfg = model.config
     H = cfg.num_attention_heads
-    if getattr(cfg, 'num_key_value_heads', H) != H:
-        raise NotImplementedError("reordering needs MHA (num_key_value_heads == num_attention_heads)")
+    KV = getattr(cfg, 'num_key_value_heads', None) or H
+    g = H // KV
     dh = getattr(cfg, 'head_dim', None) or cfg.hidden_size // H
     e = perms['embedding']
+    # GQA: a kv head and its g query heads must move together. Checked for every layer BEFORE
+    # anything is changed, so a refused order leaves the model as it was.
+    kv_perms = perms.get('kv') if KV != H else perms['heads']
+    if KV != H:
+        if kv_perms is None:
+            raise ValueError("GQA model: perms need a 'kv' order; use compute_permutations(..., kv_heads=...)")
+        for hp, kp in zip(perms['heads'], kv_perms):
+            if not torch.equal(hp.reshape(KV, g) // g, kp[:, None].expand(KV, g)):
+                raise ValueError("head order does not keep kv groups together; "
+                                 "use compute_permutations(..., kv_heads=...)")
 
     def cols(lin, idx):
         lin.weight.copy_(lin.weight[:, idx])
@@ -140,10 +175,12 @@ def apply_permutations(model, perms: dict) -> None:
         rows(attn.o_proj, e)                              # write the hidden channels
         rows(mlp.down_proj, e)
 
-        hp = perms['heads'][i]                            # head h -> its dh rows/columns
+        hp, kp = perms['heads'][i], kv_perms[i]           # head h -> its dh rows/columns
         idx = (hp[:, None] * dh + torch.arange(dh)).reshape(-1)
-        for lin in (attn.q_proj, attn.k_proj, attn.v_proj):
-            rows(lin, idx)
+        kidx = (kp[:, None] * dh + torch.arange(dh)).reshape(-1)
+        rows(attn.q_proj, idx)
+        for lin in (attn.k_proj, attn.v_proj):
+            rows(lin, kidx)
         cols(attn.o_proj, idx)
 
         fp = perms['ffn'][i]
@@ -189,6 +226,9 @@ def main():
     p.add_argument('--seq-len', type=int, default=1024)
     p.add_argument('--batch', type=int, default=8, help='windows per forward pass')
     p.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
+    p.add_argument('--tol', type=float, default=1e-3,
+                   help='largest allowed |logit| change from the reordering (fp32 rounding only; a 1B '
+                        'model sums over more channels, so its rounding noise is larger)')
     p.add_argument('--seed', type=int, default=0)
     args = p.parse_args()
 
@@ -217,16 +257,16 @@ def main():
     print(f"scoring {len(windows)} calibration pieces ({calib_desc}), embed_norms={args.embed_norms} ...",
           flush=True)
     imp = collect_importance(model, batches, device=args.device, embed_norms=args.embed_norms)
-    perms = compute_permutations({k: v for k, v in imp.items()})
+    kv_heads = getattr(model.config, 'num_key_value_heads', None)
+    perms = compute_permutations({k: v for k, v in imp.items()}, kv_heads=kv_heads)
     model.cpu()
-    apply_permutations(model, {'embedding': perms['embedding'],
-                               'heads': perms['heads'], 'ffn': perms['ffn']})
+    apply_permutations(model, perms)
     model.to(args.device)
     with torch.no_grad():
         after = model(input_ids=check).logits.cpu()
     diff = float((before - after).abs().max())
     print(f"max |logit difference| before vs after reordering: {diff:.3e}", flush=True)
-    if diff > 1e-3:
+    if diff > args.tol:
         raise RuntimeError(f"reordering changed the model output (max diff {diff:.3e}); not saving")
 
     os.makedirs(args.out, exist_ok=True)
